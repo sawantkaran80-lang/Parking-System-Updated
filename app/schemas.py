@@ -35,11 +35,15 @@ class TokenResponse(BaseModel):
 
 
 # -------------------- Vehicle Schemas --------------------
+VehicleType = Literal["TWO_WHEELER", "FOUR_WHEELER"]
+
+
 class VehicleBase(BaseModel):
     reg_number: str = Field(..., min_length=4, max_length=20)
     owner_name: str = Field(..., min_length=1, max_length=100)
     contact: str = Field(..., min_length=5, max_length=20)
     flat_number: str = Field(..., min_length=1, max_length=20)
+    vehicle_type: VehicleType = "FOUR_WHEELER"
 
 
 class VehicleCreate(VehicleBase):
@@ -51,6 +55,7 @@ class VehicleUpdate(BaseModel):
     owner_name: Optional[str] = Field(default=None, min_length=1, max_length=100)
     contact: Optional[str] = Field(default=None, min_length=5, max_length=20)
     flat_number: Optional[str] = Field(default=None, min_length=1, max_length=20)
+    vehicle_type: Optional[VehicleType] = None
 
 
 class VehicleResponse(VehicleBase):
@@ -130,3 +135,90 @@ class StatsResponse(BaseModel):
     unregistered_count: int
     open_alerts: int
     total_vehicles: int
+
+
+# -------------------- Quick Plate Lookup Schema --------------------
+class VehicleLookupResponse(BaseModel):
+    queried_number: str
+    registered: bool
+    match_type: Literal["exact", "fuzzy", "none"] = "none"
+    vehicle: Optional[VehicleResponse] = None
+    recent_logs: List[VehicleLogResponse] = Field(default_factory=list)
+
+
+# -------------------- Parking Map Schemas --------------------
+ParkingSlotStatus = Literal["AVAILABLE", "OCCUPIED"]
+
+
+class ParkingSlotLayoutItem(BaseModel):
+    label: str = Field(..., min_length=1, max_length=20)
+    row: int = Field(..., ge=0, lt=30)
+    col: int = Field(..., ge=0, lt=30)
+    slot_type: VehicleType = "FOUR_WHEELER"
+    is_active: bool = True
+
+
+class ParkingLayoutResponse(BaseModel):
+    id: int
+    grid_rows: int
+    grid_cols: int
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ParkingLayoutUpdateRequest(BaseModel):
+    grid_rows: int = Field(..., ge=1, le=30, description="Number of grid rows (1 to 30).")
+    grid_cols: int = Field(..., ge=1, le=30, description="Number of grid columns (1 to 30).")
+    slots: List[ParkingSlotLayoutItem] = Field(default_factory=list)
+    confirm_remove_occupied: bool = Field(
+        default=False,
+        description="Set true to confirm removal of occupied slots outside the resized grid or disabled.",
+    )
+
+
+class ParkingSlotOccupant(BaseModel):
+    log_id: int
+    plate_number: str
+    owner_name: Optional[str] = None
+    flat_number: Optional[str] = None
+    vehicle_type: Optional[str] = None
+    entry_time: datetime
+    duration_minutes: int
+    is_registered: bool = False
+
+
+class ParkingSlotResponse(BaseModel):
+    id: int
+    label: str
+    row: int
+    col: int
+    slot_type: VehicleType
+    status: ParkingSlotStatus
+    current_log_id: Optional[int] = None
+    is_active: bool
+    occupant: Optional[ParkingSlotOccupant] = None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ParkingSlotPatchRequest(BaseModel):
+    action: Literal["ASSIGN", "FREE"]
+    plate_number: Optional[str] = Field(default=None, max_length=20)
+    slot_type: Optional[VehicleType] = None
+
+
+class ParkingTypeSummary(BaseModel):
+    total: int
+    available: int
+    occupied: int
+
+
+class ParkingSummaryResponse(BaseModel):
+    grid_rows: int
+    grid_cols: int
+    two_wheeler: ParkingTypeSummary
+    four_wheeler: ParkingTypeSummary
+    total_active: int
+    total_available: int
+    total_occupied: int

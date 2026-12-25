@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Vehicle Number Plate Reader for Society Gates (ANPR)
 
 A final-year diploma project for an Indian residential society gate monitoring system.
@@ -126,7 +125,3 @@ Set the `DATABASE_URL` environment variable (or in a `.env` file) and uncomment 
 ```env
 DATABASE_URL=mysql+pymysql://username:password@localhost:3306/society_gate
 ```
-=======
-# Parking-System
-System for vehicle parking .
->>>>>>> 327757c1b739cc10cac9ee1d6d6800618d8b7717

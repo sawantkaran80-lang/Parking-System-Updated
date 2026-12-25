@@ -11,7 +11,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app.database import SessionLocal, init_db, seed_initial_data
-from app.routers import alerts, auth, detect, logs, vehicles
+from app.routers import alerts, auth, demo, detect, logs, users, vehicles
+from app.routes import parking
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -52,6 +53,9 @@ app.include_router(vehicles.router)
 app.include_router(logs.router)
 app.include_router(alerts.router)
 app.include_router(detect.router)
+app.include_router(demo.router)
+app.include_router(users.router)
+app.include_router(parking.router)
 
 # Mount static assets (CSS/JS) and HTML templates for the web dashboard.
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")

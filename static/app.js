@@ -124,8 +124,10 @@ function showAppShell() {
     document.getElementById("userDisplayName").textContent = state.user?.name || state.user?.username || "";
     document.getElementById("userRoleBadge").textContent = state.user?.role || "";
     document.getElementById("navVehiclesBtn").classList.toggle("hidden", !isAdmin);
+    document.getElementById("navUsersBtn").classList.toggle("hidden", !isAdmin);
 
-    switchPage("home");
+    const requestedPage = new URLSearchParams(window.location.search).get("page") || "home";
+    switchPage(requestedPage);
     startAutoRefresh();
 }
 
@@ -153,7 +155,7 @@ function unlockAudio() {
         state.audioCtx = new AudioCtx();
     }
     if (state.audioCtx.state === "suspended") {
-        state.audioCtx.resume().catch(() => {});
+        state.audioCtx.resume().catch(() => { });
     }
     return state.audioCtx;
 }
@@ -237,8 +239,8 @@ function triggerUnregisteredEntryAlert(plateNumber, logId) {
 }
 
 function switchPage(pageName) {
-    // Prevent guards from opening the admin-only vehicles page.
-    if (pageName === "vehicles" && state.user?.role !== "admin") {
+    // Prevent guards from opening admin-only pages.
+    if ((pageName === "vehicles" || pageName === "users") && state.user?.role !== "admin") {
         pageName = "home";
     }
     state.activePage = pageName;
@@ -256,6 +258,8 @@ function switchPage(pageName) {
         loadAlerts();
     } else if (pageName === "vehicles") {
         loadVehicles();
+    } else if (pageName === "users") {
+        loadUsers();
     } else if (pageName === "search") {
         loadSearchLogs();
     }
@@ -311,10 +315,11 @@ function updateAlertBadge(openCount) {
 // -------------------- Home Page --------------------
 async function loadHomeData() {
     try {
-        const [stats, logsData, lastPlate] = await Promise.all([
+        const [stats, logsData, lastPlate, analytics] = await Promise.all([
             apiFetch("/stats"),
             apiFetch("/logs?page=1&page_size=15"),
             apiFetch("/last-plate"),
+            apiFetch("/analytics"),
         ]);
 
         document.getElementById("statEntries").textContent = stats.today_entries;
@@ -325,12 +330,198 @@ async function loadHomeData() {
 
         renderLogRows("liveLogsBody", logsData.items);
         renderLastPlate(lastPlate);
+        renderAnalytics(analytics);
         checkNewUnregisteredEntries(logsData.items);
 
         document.getElementById("homeLastUpdated").textContent =
             `Updated ${new Date().toLocaleTimeString("en-IN")}`;
     } catch (err) {
         console.error("Failed to refresh home data:", err);
+    }
+}
+
+// -------------------- Toast, Live Clock, Barrier & Analytics --------------------
+function showToast(message, variant = "info") {
+    const container = document.getElementById("toastContainer");
+    if (!container) return;
+    const toast = document.createElement("div");
+    toast.className = `toast ${variant === "success" ? "toast-success" : variant === "danger" ? "toast-danger" : ""}`;
+    toast.textContent = message;
+    container.appendChild(toast);
+    setTimeout(() => {
+        toast.remove();
+    }, 3600);
+}
+
+function startLiveClock() {
+    const clockEl = document.getElementById("liveClock");
+    if (!clockEl) return;
+    const tick = () => {
+        clockEl.textContent = new Date().toLocaleTimeString("en-IN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+        });
+    };
+    tick();
+    setInterval(tick, 1000);
+}
+
+function renderAnalytics(data) {
+    if (!data) return;
+    const insidePill = document.getElementById("insideNowPill");
+    if (insidePill) insidePill.textContent = `${data.inside_now || 0} Inside`;
+
+    const avgEl = document.getElementById("avgConfidenceMetric");
+    if (avgEl) avgEl.textContent = `${Math.round((data.avg_confidence || 0) * 100)}%`;
+
+    const totalEl = document.getElementById("totalLogsMetric");
+    if (totalEl) totalEl.textContent = String(data.total_logs || 0);
+
+    const reg = data.registered_total || 0;
+    const unreg = data.unregistered_total || 0;
+    const sum = reg + unreg;
+    const pct = sum > 0 ? Math.round((reg / sum) * 100) : 0;
+    const pctEl = document.getElementById("donutPercent");
+    if (pctEl) pctEl.textContent = `${pct}%`;
+
+    const donut = document.getElementById("securityDonut");
+    if (donut) {
+        if (sum === 0) {
+            donut.style.background = "conic-gradient(#e2e8f0 0deg, #e2e8f0 360deg)";
+        } else {
+            const regDeg = Math.round((reg / sum) * 360);
+            donut.style.background = `conic-gradient(#16a34a 0deg ${regDeg}deg, #ef4444 ${regDeg}deg 360deg)`;
+        }
+    }
+
+    const chart = document.getElementById("hourlyChart");
+    if (!chart || !data.hourly) return;
+    const maxVal = Math.max(1, ...data.hourly.map((h) => Math.max(h.entries, h.exits)));
+    if (data.total_logs === 0) {
+        chart.innerHTML = '<span class="muted small-text" style="margin:auto">No traffic data yet. Click "Load Sample Day" to preview.</span>';
+        return;
+    }
+
+    chart.innerHTML = data.hourly
+        .map((bucket) => {
+            const dt = new Date(bucket.label);
+            const label = Number.isNaN(dt.getTime())
+                ? "--"
+                : dt.toLocaleTimeString("en-IN", { hour: "2-digit", hour12: true }).replace(" ", "");
+            const entryPct = bucket.entries > 0 ? Math.max(8, Math.round((bucket.entries / maxVal) * 100)) : 3;
+            const exitPct = bucket.exits > 0 ? Math.max(8, Math.round((bucket.exits / maxVal) * 100)) : 3;
+            return `
+                <div class="chart-col" title="${bucket.entries} entry, ${bucket.exits} exit">
+                    <div class="chart-bars">
+                        <div class="chart-bar bar-entry" style="height:${entryPct}%"></div>
+                        <div class="chart-bar bar-exit" style="height:${exitPct}%"></div>
+                    </div>
+                    <span class="chart-label">${label}</span>
+                </div>
+            `;
+        })
+        .join("");
+}
+
+function resetPipelineSteps() {
+    document.querySelectorAll(".pipe-step").forEach((el) => {
+        el.classList.remove("step-active", "step-done", "step-alert");
+    });
+}
+
+async function runPipelineVisual(registered, plateNumber, messageText) {
+    const stage = document.getElementById("barrierStage");
+    const badge = document.getElementById("gateStatusBadge");
+    const readoutPlate = document.getElementById("gateReadoutPlate");
+    const readoutMsg = document.getElementById("gateReadoutMsg");
+    const steps = [...document.querySelectorAll(".pipe-step")];
+
+    resetPipelineSteps();
+    if (stage) stage.classList.remove("gate-open", "gate-alert");
+    if (badge) {
+        badge.className = "badge badge-blue";
+        badge.textContent = "SCANNING";
+    }
+    if (readoutPlate) readoutPlate.textContent = plateNumber;
+    if (readoutMsg) readoutMsg.textContent = "Analyzing camera frame...";
+
+    for (let i = 0; i < steps.length; i += 1) {
+        steps[i].classList.add("step-active");
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        steps[i].classList.remove("step-active");
+        if (i === steps.length - 1 && !registered) {
+            steps[i].classList.add("step-alert");
+        } else {
+            steps[i].classList.add("step-done");
+        }
+    }
+
+    if (registered) {
+        if (stage) stage.classList.add("gate-open");
+        if (badge) {
+            badge.className = "badge badge-green";
+            badge.textContent = "BARRIER OPEN";
+        }
+    } else {
+        if (stage) stage.classList.add("gate-alert");
+        if (badge) {
+            badge.className = "badge badge-red";
+            badge.textContent = "GATE LOCKED";
+        }
+    }
+    if (readoutMsg) readoutMsg.textContent = messageText;
+}
+
+async function handleSimulateScan(plateNumber, gateMode) {
+    try {
+        const res = await apiFetch("/demo/simulate", {
+            method: "POST",
+            body: JSON.stringify({
+                plate_number: plateNumber,
+                gate_type: gateMode,
+                confidence: resConfidence(plateNumber),
+            }),
+        });
+        const msg = res.registered
+            ? `${res.movement_type} ALLOWED · ${res.owner_name} (${res.flat_number})`
+            : `UNREGISTERED ALERT · ${res.movement_type} BLOCKED`;
+
+        await runPipelineVisual(res.registered, res.plate_number, msg);
+        if (res.registered) {
+            showToast(`${res.plate_number}: ${msg}`, "success");
+        } else {
+            triggerUnregisteredEntryAlert(res.plate_number, res.log_id);
+            showToast(`ALERT: Unregistered vehicle ${res.plate_number} detected!`, "danger");
+        }
+        await loadHomeData();
+    } catch (err) {
+        showToast(err.message, "danger");
+    }
+}
+
+function resConfidence(plate) {
+    return plate === "MH14XY9999" ? 0.89 : plate === "DL01CA9988" ? 0.95 : 0.97;
+}
+
+async function handleSeedDemo() {
+    const btn = document.getElementById("seedDemoBtn");
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Loading...";
+    }
+    try {
+        const res = await apiFetch("/demo/seed", { method: "POST" });
+        showToast(res.message, "success");
+        await loadHomeData();
+    } catch (err) {
+        showToast(err.message, "danger");
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.textContent = "Load Sample Day";
+        }
     }
 }
 
@@ -526,22 +717,27 @@ async function loadVehicles() {
         renderVehiclesTable(items);
     } catch (err) {
         document.getElementById("vehiclesTableBody").innerHTML =
-            `<tr><td colspan="5" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+            `<tr><td colspan="6" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
     }
 }
 
 function renderVehiclesTable(items) {
     const tbody = document.getElementById("vehiclesTableBody");
     if (!items || items.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">No registered vehicles found.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No registered vehicles found.</td></tr>';
         return;
     }
 
     tbody.innerHTML = items
         .map(
-            (v) => `
+            (v) => {
+                const typeBadge = v.vehicle_type === "TWO_WHEELER"
+                    ? '<span class="badge badge-blue">2W Bike</span>'
+                    : '<span class="badge badge-neutral">4W Car</span>';
+                return `
             <tr>
                 <td class="plate-code">${escapeHtml(v.reg_number)}</td>
+                <td>${typeBadge}</td>
                 <td>${escapeHtml(v.owner_name)}</td>
                 <td>${escapeHtml(v.flat_number)}</td>
                 <td>${escapeHtml(v.contact)}</td>
@@ -550,7 +746,8 @@ function renderVehiclesTable(items) {
                     <button type="button" class="btn btn-danger btn-sm" onclick="deleteVehicle(${v.id}, '${escapeHtml(v.reg_number)}')">Delete</button>
                 </td>
             </tr>
-        `
+        `;
+            }
         )
         .join("");
 }
@@ -560,6 +757,7 @@ function openVehicleModal(vehicle = null) {
     document.getElementById("vehicleModalTitle").textContent = vehicle ? "Edit Vehicle" : "Add Vehicle";
     document.getElementById("vehicleEditId").value = vehicle ? String(vehicle.id) : "";
     document.getElementById("vehicleRegInput").value = vehicle ? vehicle.reg_number : "";
+    document.getElementById("vehicleTypeInput").value = vehicle ? (vehicle.vehicle_type || "FOUR_WHEELER") : "FOUR_WHEELER";
     document.getElementById("vehicleOwnerInput").value = vehicle ? vehicle.owner_name : "";
     document.getElementById("vehicleFlatInput").value = vehicle ? vehicle.flat_number : "";
     document.getElementById("vehicleContactInput").value = vehicle ? vehicle.contact : "";
@@ -593,6 +791,7 @@ async function handleVehicleSave(event) {
 
     const payload = {
         reg_number: document.getElementById("vehicleRegInput").value.trim().toUpperCase(),
+        vehicle_type: document.getElementById("vehicleTypeInput").value,
         owner_name: document.getElementById("vehicleOwnerInput").value.trim(),
         flat_number: document.getElementById("vehicleFlatInput").value.trim(),
         contact: document.getElementById("vehicleContactInput").value.trim(),
@@ -617,6 +816,162 @@ async function handleVehicleSave(event) {
         errorEl.classList.remove("hidden");
     }
 }
+
+// -------------------- Quick Lookup & CSV Report Helpers --------------------
+async function handleQuickLookup(event) {
+    event.preventDefault();
+    const input = document.getElementById("quickLookupInput");
+    const resultEl = document.getElementById("quickLookupResult");
+    const submitBtn = document.getElementById("quickLookupBtn");
+    const plate = input.value.trim();
+    if (!plate) return;
+
+    resultEl.classList.add("hidden");
+    resultEl.classList.remove("lookup-registered", "lookup-unregistered");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Checking...";
+
+    try {
+        const data = await apiFetch(`/vehicles/check?number=${encodeURIComponent(plate)}`);
+        if (data.registered && data.vehicle) {
+            const matchNote = data.match_type === "fuzzy" ? " (fuzzy OCR match)" : "";
+            const lastLog = data.recent_logs && data.recent_logs[0];
+            const lastSeen = lastLog
+                ? `Last seen: ${escapeHtml(lastLog.type)} at ${formatDateTime(lastLog.timestamp)}`
+                : "No gate logs yet";
+            resultEl.classList.add("lookup-registered");
+            resultEl.innerHTML = `
+                <div class="lookup-result-main">
+                    <strong>AUTHORIZED &mdash; ${escapeHtml(data.vehicle.reg_number)}${matchNote}</strong>
+                    <span>Owner: ${escapeHtml(data.vehicle.owner_name)} &middot; Flat ${escapeHtml(data.vehicle.flat_number)} &middot; Contact: ${escapeHtml(data.vehicle.contact)}</span>
+                    <span class="small-text">${lastSeen}</span>
+                </div>
+                <span class="badge badge-green">Registered</span>
+            `;
+        } else {
+            const seenCount = data.recent_logs ? data.recent_logs.length : 0;
+            resultEl.classList.add("lookup-unregistered");
+            resultEl.innerHTML = `
+                <div class="lookup-result-main">
+                    <strong>UNREGISTERED &mdash; ${escapeHtml(data.queried_number)}</strong>
+                    <span>Not found in society resident vehicles. ${seenCount > 0 ? `${seenCount} recent log(s) recorded.` : "No prior gate logs."}</span>
+                </div>
+                <span class="badge badge-red">Alert Required</span>
+            `;
+        }
+        resultEl.classList.remove("hidden");
+    } catch (err) {
+        resultEl.classList.add("lookup-unregistered");
+        resultEl.innerHTML = `<span>${escapeHtml(err.message)}</span>`;
+        resultEl.classList.remove("hidden");
+    } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Verify Plate";
+    }
+}
+
+async function downloadCsv(url, fallbackFilename) {
+    const headers = new Headers();
+    if (state.token) {
+        headers.set("Authorization", `Bearer ${state.token}`);
+    }
+    const response = await fetch(url, { headers });
+    if (response.status === 401) {
+        logout();
+        return;
+    }
+    if (!response.ok) {
+        throw new Error(`Export failed (${response.status})`);
+    }
+    const blob = await response.blob();
+    const link = document.createElement("a");
+    const objectUrl = URL.createObjectURL(blob);
+    link.href = objectUrl;
+    link.download = fallbackFilename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+}
+
+// -------------------- Users Page (Admin Only) --------------------
+async function loadUsers() {
+    const tbody = document.getElementById("usersTableBody");
+    try {
+        const users = await apiFetch("/users");
+        if (!users || users.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">No users found.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = users
+            .map((u) => {
+                const roleBadge =
+                    u.role === "admin"
+                        ? '<span class="badge badge-blue">ADMIN</span>'
+                        : '<span class="badge badge-neutral">GUARD</span>';
+                const isSelf = state.user && state.user.id === u.id;
+                const actionHtml = isSelf
+                    ? '<span class="muted small-text">Current user</span>'
+                    : `<button type="button" class="btn btn-danger btn-sm" onclick="deleteUserAccount(${u.id}, '${escapeHtml(u.username)}')">Delete</button>`;
+                return `
+                    <tr>
+                        <td>${escapeHtml(u.name)}</td>
+                        <td class="plate-code">${escapeHtml(u.username)}</td>
+                        <td>${roleBadge}</td>
+                        <td>${actionHtml}</td>
+                    </tr>
+                `;
+            })
+            .join("");
+    } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="4" class="empty-cell">${escapeHtml(err.message)}</td></tr>`;
+    }
+}
+
+function openUserModal() {
+    document.getElementById("userForm").reset();
+    document.getElementById("userFormError").classList.add("hidden");
+    document.getElementById("userModal").classList.remove("hidden");
+}
+
+function closeUserModal() {
+    document.getElementById("userModal").classList.add("hidden");
+}
+
+async function handleUserSave(event) {
+    event.preventDefault();
+    const errorEl = document.getElementById("userFormError");
+    errorEl.classList.add("hidden");
+
+    const payload = {
+        name: document.getElementById("userNameInput").value.trim(),
+        username: document.getElementById("userUsernameInput").value.trim(),
+        role: document.getElementById("userRoleInput").value,
+        password: document.getElementById("userPasswordInput").value,
+    };
+
+    try {
+        await apiFetch("/users", {
+            method: "POST",
+            body: JSON.stringify(payload),
+        });
+        closeUserModal();
+        await loadUsers();
+    } catch (err) {
+        errorEl.textContent = err.message;
+        errorEl.classList.remove("hidden");
+    }
+}
+
+window.deleteUserAccount = async function deleteUserAccount(userId, username) {
+    if (!window.confirm(`Delete user '${username}'?`)) return;
+    try {
+        await apiFetch(`/users/${userId}`, { method: "DELETE" });
+        await loadUsers();
+    } catch (err) {
+        alert(err.message);
+    }
+};
 
 // -------------------- Search Page --------------------
 async function loadSearchLogs(page = state.searchPage) {
@@ -723,16 +1078,81 @@ async function initApp() {
     });
 
     document.getElementById("refreshHomeBtn").addEventListener("click", loadHomeData);
+    document.getElementById("quickLookupForm").addEventListener("submit", handleQuickLookup);
     document.getElementById("detectForm").addEventListener("submit", handleDetectSubmit);
+    document.querySelectorAll(".plate-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+            const input = document.getElementById("quickLookupInput");
+            if (input) {
+                input.value = chip.dataset.plate || "";
+                document.getElementById("quickLookupForm").requestSubmit();
+            }
+        });
+    });
+    document.querySelectorAll("[data-sim-plate]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+            handleSimulateScan(btn.dataset.simPlate, btn.dataset.simMode || "AUTO");
+        });
+    });
+    const seedDemoBtn = document.getElementById("seedDemoBtn");
+    if (seedDemoBtn) {
+        seedDemoBtn.addEventListener("click", handleSeedDemo);
+    }
+    startLiveClock();
+    document.querySelectorAll(".hero-nav-jump").forEach((btn) => {
+        btn.addEventListener("click", () => switchPage(btn.dataset.page));
+    });
+    const fileInput = document.getElementById("detectFileInput");
+    const fileNameLabel = document.getElementById("detectFileName");
+    if (fileInput && fileNameLabel) {
+        fileInput.addEventListener("change", () => {
+            fileNameLabel.textContent = fileInput.files[0]
+                ? `Selected: ${fileInput.files[0].name}`
+                : "Click to select a vehicle image";
+        });
+    }
 
     document.getElementById("alertsStatusFilter").addEventListener("change", () => loadAlerts(1));
     document.getElementById("refreshAlertsBtn").addEventListener("click", () => loadAlerts(state.alertsPage));
+    document.getElementById("exportAlertsBtn").addEventListener("click", async () => {
+        const statusVal = document.getElementById("alertsStatusFilter").value;
+        const url = statusVal ? `/alerts/export?status=${encodeURIComponent(statusVal)}` : "/alerts/export";
+        try {
+            await downloadCsv(url, "security_alerts_report.csv");
+        } catch (err) {
+            alert(err.message);
+        }
+    });
 
     document.getElementById("vehicleSearchInput").addEventListener("input", () => loadVehicles());
     document.getElementById("addVehicleBtn").addEventListener("click", () => openVehicleModal(null));
     document.getElementById("closeVehicleModalBtn").addEventListener("click", closeVehicleModal);
     document.getElementById("cancelVehicleModalBtn").addEventListener("click", closeVehicleModal);
     document.getElementById("vehicleForm").addEventListener("submit", handleVehicleSave);
+
+    document.getElementById("addUserBtn").addEventListener("click", openUserModal);
+    document.getElementById("closeUserModalBtn").addEventListener("click", closeUserModal);
+    document.getElementById("cancelUserModalBtn").addEventListener("click", closeUserModal);
+    document.getElementById("userForm").addEventListener("submit", handleUserSave);
+
+    document.getElementById("exportLogsBtn").addEventListener("click", async () => {
+        const params = new URLSearchParams();
+        const number = document.getElementById("searchNumber").value.trim();
+        const startDate = document.getElementById("searchStartDate").value;
+        const endDate = document.getElementById("searchEndDate").value;
+        const moveType = document.getElementById("searchType").value;
+        if (number) params.set("number", number);
+        if (startDate) params.set("start_date", startDate);
+        if (endDate) params.set("end_date", endDate);
+        if (moveType) params.set("type", moveType);
+        const query = params.toString();
+        try {
+            await downloadCsv(query ? `/logs/export?${query}` : "/logs/export", "vehicle_logs_report.csv");
+        } catch (err) {
+            alert(err.message);
+        }
+    });
+    document.getElementById("printReportBtn").addEventListener("click", () => window.print());
 
     document.getElementById("searchForm").addEventListener("submit", (e) => {
         e.preventDefault();

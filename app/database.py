@@ -53,11 +53,25 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db() -> None:
-    """Create all database tables if they do not already exist."""
+    """Create all database tables if they do not already exist and run safe column migrations."""
     # Import models here so SQLAlchemy registers every table on Base.metadata.
+    from sqlalchemy import inspect, text
     from app import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+
+    # Safe migration for existing SQLite/SQL databases created before vehicle_type was added.
+    inspector = inspect(engine)
+    if "vehicles" in inspector.get_table_names():
+        existing_cols = {col["name"] for col in inspector.get_columns("vehicles")}
+        if "vehicle_type" not in existing_cols:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE vehicles "
+                        "ADD COLUMN vehicle_type VARCHAR(20) NOT NULL DEFAULT 'FOUR_WHEELER'"
+                    )
+                )
 
 
 def seed_initial_data(db: Session) -> None:

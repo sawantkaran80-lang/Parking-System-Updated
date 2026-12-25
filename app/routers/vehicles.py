@@ -3,13 +3,19 @@
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 from app.models import User, Vehicle, VehicleLog
-from app.schemas import VehicleCreate, VehicleResponse, VehicleUpdate
-from app.security import require_admin
-from app.services import normalize_plate
+from app.schemas import (
+    VehicleCreate,
+    VehicleLogResponse,
+    VehicleLookupResponse,
+    VehicleResponse,
+    VehicleUpdate,
+)
+from app.security import require_admin, require_guard_or_admin
+from app.services import normalize_plate, verify_plate
 
 router = APIRouter(prefix="/vehicles", tags=["Vehicles"])
 
@@ -30,6 +36,65 @@ def list_vehicles(
             | Vehicle.flat_number.ilike(term)
         )
     return query.all()
+
+
+@router.get("/check", response_model=VehicleLookupResponse)
+def check_vehicle_plate(
+    number: str = Query(..., min_length=1, description="Plate number to verify."),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_guard_or_admin),
+):
+    """Quickly verify whether a plate is registered and return its recent gate logs."""
+    normalized = normalize_plate(number)
+    if len(normalized) < 4:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter at least 4 alphanumeric characters for the plate number.",
+        )
+
+    matched_vehicle = verify_plate(db, normalized)
+    if matched_vehicle is None:
+        match_type = "none"
+    elif matched_vehicle.reg_number == normalized:
+        match_type = "exact"
+    else:
+        match_type = "fuzzy"
+    log_query = db.query(VehicleLog).options(joinedload(VehicleLog.vehicle))
+    if matched_vehicle is not None:
+        log_query = log_query.filter(
+            (VehicleLog.vehicle_id == matched_vehicle.id)
+            | (VehicleLog.detected_number == normalized)
+        )
+    else:
+        log_query = log_query.filter(VehicleLog.detected_number == normalized)
+
+    recent_rows = (
+        log_query.order_by(VehicleLog.timestamp.desc(), VehicleLog.id.desc())
+        .limit(5)
+        .all()
+    )
+    recent_logs = [
+        VehicleLogResponse(
+            id=row.id,
+            vehicle_id=row.vehicle_id,
+            detected_number=row.detected_number,
+            timestamp=row.timestamp,
+            type=row.type,
+            confidence=row.confidence,
+            owner_name=row.vehicle.owner_name if row.vehicle else None,
+            flat_number=row.vehicle.flat_number if row.vehicle else None,
+            is_registered=row.vehicle_id is not None,
+        )
+        for row in recent_rows
+    ]
+
+    return VehicleLookupResponse(
+        queried_number=normalized,
+        registered=matched_vehicle is not None,
+        match_type=match_type,
+        vehicle=matched_vehicle,
+        recent_logs=recent_logs,
+    )
 
 
 @router.get("/{vehicle_id}", response_model=VehicleResponse)
@@ -71,6 +136,7 @@ def create_vehicle(
         owner_name=payload.owner_name.strip(),
         contact=payload.contact.strip(),
         flat_number=payload.flat_number.strip(),
+        vehicle_type=payload.vehicle_type,
     )
     db.add(vehicle)
     db.commit()
@@ -115,6 +181,8 @@ def update_vehicle(
         vehicle.contact = payload.contact.strip()
     if payload.flat_number is not None:
         vehicle.flat_number = payload.flat_number.strip()
+    if payload.vehicle_type is not None:
+        vehicle.vehicle_type = payload.vehicle_type
 
     db.commit()
     db.refresh(vehicle)

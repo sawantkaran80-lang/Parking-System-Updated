@@ -1,9 +1,12 @@
 """Router for viewing and reviewing unregistered-vehicle security alerts."""
 
+import csv
+import io
 import math
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
@@ -61,6 +64,48 @@ def list_alerts(
         page=page,
         page_size=page_size,
         total_pages=total_pages,
+    )
+
+
+@router.get("/export")
+def export_alerts_csv(
+    status_filter: Optional[Literal["OPEN", "REVIEWED", "RESOLVED"]] = Query(
+        default=None, alias="status"
+    ),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_guard_or_admin),
+):
+    """Export security alerts as a downloadable CSV report."""
+    query = db.query(Alert).options(joinedload(Alert.log))
+    if status_filter is not None:
+        query = query.filter(Alert.status == status_filter)
+
+    rows = query.order_by(Alert.alert_time.desc(), Alert.id.desc()).all()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(
+        ["Alert ID", "Alert Time (UTC)", "Plate Number", "Alert Type", "Movement", "Confidence (%)", "Status"]
+    )
+    for row in rows:
+        conf = round(float(row.log.confidence or 0.0) * 100, 1) if row.log else ""
+        writer.writerow(
+            [
+                row.id,
+                row.alert_time.isoformat() if row.alert_time else "",
+                row.log.detected_number if row.log else "",
+                row.alert_type,
+                row.log.type if row.log else "",
+                conf,
+                row.status,
+            ]
+        )
+
+    output.seek(0)
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="security_alerts_report.csv"'},
     )
 
 

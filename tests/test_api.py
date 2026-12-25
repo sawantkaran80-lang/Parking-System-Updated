@@ -315,3 +315,154 @@ def test_dashboard_assets_and_last_plate_endpoints(api_client):
     img_resp = client.get("/last-plate-image")
     assert img_resp.status_code == 200
     assert img_resp.headers["cache-control"] == "no-store"
+
+
+def test_manage_users_admin_only(api_client):
+    """Verify admin-only user listing, creation, duplicate rejection, and self-delete guard."""
+    client, _ = api_client
+    admin_headers = _login(client, "admin", "admin123")
+    guard_headers = _login(client, "guard1", "guard123")
+
+    # Guard cannot access /users
+    assert client.get("/users", headers=guard_headers).status_code == 403
+
+    # Admin lists seeded admin + guard1
+    users_resp = client.get("/users", headers=admin_headers)
+    assert users_resp.status_code == 200
+    users = users_resp.json()
+    assert len(users) == 2
+
+    # Admin creates a new guard account
+    create_resp = client.post(
+        "/users",
+        json={"name": "Night Guard", "username": "guard2", "password": "secret", "role": "guard"},
+        headers=admin_headers,
+    )
+    assert create_resp.status_code == 201
+    new_user = create_resp.json()
+    assert new_user["username"] == "guard2"
+    assert new_user["role"] == "guard"
+
+    # Duplicate username rejected
+    dup_resp = client.post(
+        "/users",
+        json={"name": "Dup", "username": "guard2", "password": "secret", "role": "guard"},
+        headers=admin_headers,
+    )
+    assert dup_resp.status_code == 409
+
+    # New guard can log in
+    assert _login(client, "guard2", "secret")["Authorization"].startswith("Bearer ")
+
+    # Admin cannot delete own account
+    admin_id = next(u["id"] for u in users if u["username"] == "admin")
+    assert client.delete(f"/users/{admin_id}", headers=admin_headers).status_code == 400
+
+    # Admin deletes guard2
+    assert client.delete(f"/users/{new_user['id']}", headers=admin_headers).status_code == 204
+
+
+def test_quick_vehicle_check_and_csv_exports(api_client):
+    """Verify quick plate lookup and downloadable CSV reports for logs and alerts."""
+    client, TestingSession = api_client
+    guard_headers = _login(client, "guard1", "guard123")
+
+    # Seed one registered and one unregistered log via pipeline override
+    def make_reg_pipeline():
+        return ANPRPipeline(detector=_MockDetector(), ocr=_MockOCR("MH12AB1234", 0.95, True))
+
+    def make_unreg_pipeline():
+        return ANPRPipeline(detector=_MockDetector(), ocr=_MockOCR("MH14XY9999", 0.88, True))
+
+    app.dependency_overrides[get_pipeline] = make_reg_pipeline
+    fake_img = np.zeros((20, 40, 3), dtype=np.uint8)
+    import cv2
+
+    ok, buf = cv2.imencode(".jpg", fake_img)
+    assert ok
+    assert (
+        client.post("/detect", files={"file": ("a.jpg", buf.tobytes(), "image/jpeg")}, headers=guard_headers).status_code
+        == 200
+    )
+
+    app.dependency_overrides[get_pipeline] = make_unreg_pipeline
+    assert (
+        client.post("/detect", files={"file": ("b.jpg", buf.tobytes(), "image/jpeg")}, headers=guard_headers).status_code
+        == 200
+    )
+
+    # Quick lookup: exact match
+    exact = client.get("/vehicles/check?number=mh 12 ab 1234", headers=guard_headers)
+    assert exact.status_code == 200
+    assert exact.json()["registered"] is True
+    assert exact.json()["match_type"] == "exact"
+    assert exact.json()["vehicle"]["owner_name"] == "Rajesh Sharma"
+    assert len(exact.json()["recent_logs"]) == 1
+
+    # Quick lookup: fuzzy match (1 char difference)
+    fuzzy = client.get("/vehicles/check?number=MH12AB1235", headers=guard_headers)
+    assert fuzzy.status_code == 200
+    assert fuzzy.json()["registered"] is True
+    assert fuzzy.json()["match_type"] == "fuzzy"
+
+    # Quick lookup: unregistered
+    unreg = client.get("/vehicles/check?number=MH14XY9999", headers=guard_headers)
+    assert unreg.status_code == 200
+    assert unreg.json()["registered"] is False
+    assert unreg.json()["match_type"] == "none"
+
+    # CSV export: logs
+    logs_csv = client.get("/logs/export", headers=guard_headers)
+    assert logs_csv.status_code == 200
+    assert "text/csv" in logs_csv.headers["content-type"]
+    assert "MH12AB1234" in logs_csv.text
+    assert "MH14XY9999" in logs_csv.text
+
+    # CSV export: alerts
+    alerts_csv = client.get("/alerts/export?status=OPEN", headers=guard_headers)
+    assert alerts_csv.status_code == 200
+    assert "text/csv" in alerts_csv.headers["content-type"]
+    assert "MH14XY9999" in alerts_csv.text
+    assert "MH12AB1234" not in alerts_csv.text
+
+
+def test_demo_simulator_and_analytics(api_client):
+    """Verify simulated scans, demo seeding, plate image capture, and analytics endpoint."""
+    client, _ = api_client
+    guard_headers = _login(client, "guard1", "guard123")
+
+    # Simulate registered entry
+    reg_sim = client.post(
+        "/demo/simulate",
+        json={"plate_number": "MH12AB1234", "gate_type": "ENTRY", "confidence": 0.96},
+        headers=guard_headers,
+    )
+    assert reg_sim.status_code == 200
+    assert reg_sim.json()["registered"] is True
+    assert reg_sim.json()["alert_created"] is False
+
+    # Simulate unregistered alert
+    unreg_sim = client.post(
+        "/demo/simulate",
+        json={"plate_number": "MH14XY9999", "gate_type": "ENTRY", "confidence": 0.89},
+        headers=guard_headers,
+    )
+    assert unreg_sim.status_code == 200
+    assert unreg_sim.json()["registered"] is False
+    assert unreg_sim.json()["alert_created"] is True
+
+    # Seed sample day activity
+    seed_resp = client.post("/demo/seed", headers=guard_headers)
+    assert seed_resp.status_code == 200
+    assert seed_resp.json()["created_logs"] >= 5
+    assert seed_resp.json()["created_alerts"] >= 1
+
+    # Verify analytics endpoint
+    analytics_resp = client.get("/analytics", headers=guard_headers)
+    assert analytics_resp.status_code == 200
+    data = analytics_resp.json()
+    assert len(data["hourly"]) == 8
+    assert data["total_logs"] >= 7
+    assert data["registered_total"] >= 1
+    assert data["unregistered_total"] >= 1
+    assert 0.0 < data["avg_confidence"] <= 1.0

@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import relationship
 
 from app.database import Base
@@ -35,6 +35,8 @@ class Vehicle(Base):
     owner_name = Column(String(100), nullable=False)
     contact = Column(String(20), nullable=False)
     flat_number = Column(String(20), nullable=False)
+    # Vehicle category used for parking slot matching: "TWO_WHEELER" or "FOUR_WHEELER".
+    vehicle_type = Column(String(20), nullable=False, default="FOUR_WHEELER", server_default="FOUR_WHEELER")
 
     # One vehicle can have many entry/exit logs.
     logs = relationship("VehicleLog", back_populates="vehicle")
@@ -69,3 +71,34 @@ class Alert(Base):
     status = Column(String(20), nullable=False, default="OPEN")  # "OPEN" or "RESOLVED"
 
     log = relationship("VehicleLog", back_populates="alerts")
+
+
+class ParkingLayout(Base):
+    """Single-row configuration storing the grid dimensions of the society parking map."""
+
+    __tablename__ = "parking_layouts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    grid_rows = Column(Integer, nullable=False, default=4)
+    grid_cols = Column(Integer, nullable=False, default=8)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
+
+
+class ParkingSlot(Base):
+    """Represents one parking cell on the grid (two-wheeler or four-wheeler slot)."""
+
+    __tablename__ = "parking_slots"
+    __table_args__ = (
+        UniqueConstraint("row", "col", name="uq_parking_slot_row_col"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    label = Column(String(20), nullable=False, index=True)  # e.g. "A1", "B3"
+    row = Column(Integer, nullable=False)
+    col = Column(Integer, nullable=False)
+    slot_type = Column(String(20), nullable=False, default="FOUR_WHEELER")  # "TWO_WHEELER" | "FOUR_WHEELER"
+    status = Column(String(20), nullable=False, default="AVAILABLE")  # "AVAILABLE" | "OCCUPIED"
+    current_log_id = Column(Integer, ForeignKey("vehicle_logs.id", ondelete="SET NULL"), nullable=True, index=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+
+    current_log = relationship("VehicleLog", foreign_keys=[current_log_id])

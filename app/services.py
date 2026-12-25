@@ -7,7 +7,7 @@ from typing import Optional
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.models import Alert, Vehicle, VehicleLog
+from app.models import Alert, ParkingSlot, Vehicle, VehicleLog
 
 COOLDOWN_SECONDS = 45
 
@@ -184,6 +184,105 @@ def log_vehicle(
         )
         db.add(alert)
 
+    # Integrate with Parking Map slot assignment / freeing (after cooldown check).
+    if resolved_type == "ENTRY" and vehicle is not None:
+        _assign_slot_on_entry(db, vehicle=vehicle, log_entry=log_entry)
+    elif resolved_type == "EXIT":
+        _free_slot_on_exit(db, normalized_number=normalized, vehicle=vehicle)
+
     db.commit()
     db.refresh(log_entry)
     return log_entry
+
+
+def _find_occupied_slots_for_vehicle(
+    db: Session,
+    normalized_number: str,
+    vehicle: Optional[Vehicle] = None,
+):
+    """Return all OCCUPIED parking slots currently linked to this vehicle or plate number."""
+    query = (
+        db.query(ParkingSlot)
+        .join(VehicleLog, ParkingSlot.current_log_id == VehicleLog.id)
+        .filter(ParkingSlot.status == "OCCUPIED")
+    )
+    if vehicle is not None:
+        query = query.filter(
+            or_(
+                VehicleLog.vehicle_id == vehicle.id,
+                VehicleLog.detected_number == normalized_number,
+            )
+        )
+    else:
+        query = query.filter(VehicleLog.detected_number == normalized_number)
+    return query.all()
+
+
+def _assign_slot_on_entry(db: Session, vehicle: Vehicle, log_entry: VehicleLog) -> Optional[ParkingSlot]:
+    """
+    Auto-assign the first AVAILABLE active slot matching `vehicle.vehicle_type`.
+
+    - Skips assignment if this vehicle already occupies a slot (no duplicate assignments).
+    - If active slots of this type exist and none are free, raises a "Parking full for <type>" Alert.
+    """
+    existing = _find_occupied_slots_for_vehicle(
+        db,
+        normalized_number=normalize_plate(vehicle.reg_number),
+        vehicle=vehicle,
+    )
+    if existing:
+        return existing[0]
+
+    v_type = (vehicle.vehicle_type or "FOUR_WHEELER").upper()
+    total_of_type = (
+        db.query(ParkingSlot)
+        .filter(ParkingSlot.is_active.is_(True), ParkingSlot.slot_type == v_type)
+        .count()
+    )
+    if total_of_type == 0:
+        # No slots of this type have been configured on the map yet.
+        return None
+
+    free_slot = (
+        db.query(ParkingSlot)
+        .filter(
+            ParkingSlot.is_active.is_(True),
+            ParkingSlot.slot_type == v_type,
+            ParkingSlot.status == "AVAILABLE",
+        )
+        .order_by(ParkingSlot.row.asc(), ParkingSlot.col.asc(), ParkingSlot.id.asc())
+        .first()
+    )
+
+    if free_slot is not None:
+        free_slot.status = "OCCUPIED"
+        free_slot.current_log_id = log_entry.id
+        return free_slot
+
+    # Parking is full for this vehicle type -> raise an alert.
+    db.add(
+        Alert(
+            log_id=log_entry.id,
+            alert_type=f"Parking full for {v_type}",
+            alert_time=log_entry.timestamp,
+            status="OPEN",
+        )
+    )
+    return None
+
+
+def _free_slot_on_exit(
+    db: Session,
+    normalized_number: str,
+    vehicle: Optional[Vehicle] = None,
+) -> int:
+    """Free any occupied slot(s) linked to the exiting vehicle. Returns count freed."""
+    occupied_slots = _find_occupied_slots_for_vehicle(
+        db,
+        normalized_number=normalized_number,
+        vehicle=vehicle,
+    )
+    for slot in occupied_slots:
+        slot.status = "AVAILABLE"
+        slot.current_log_id = None
+    return len(occupied_slots)
